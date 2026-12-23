@@ -240,4 +240,52 @@ describe('PermanentTabs', () => {
         await expect(manager.initialize()).rejects.toThrow('Unsupported or invalid');
         expect(fixture.api.storage.local.set).not.toHaveBeenCalled();
     });
+
+    it('skips session and storage IPC for URL updates on untracked normal tabs', async () => {
+        await manager.handleUpdated(1, makeTab(1, { pinned: true }), { pinned: true });
+        vi.mocked(fixture.api.sessions.getTabValue).mockClear();
+        vi.mocked(fixture.api.storage.local.set).mockClear();
+
+        await manager.handleUpdated(2, makeTab(2, { url: 'https://example.com/other' }), {
+            url: 'https://example.com/other',
+        });
+
+        expect(fixture.api.sessions.getTabValue).not.toHaveBeenCalled();
+        expect(fixture.api.storage.local.set).not.toHaveBeenCalled();
+    });
+
+    it('skips storage writes and session lookups on unchanged updates for tracked tabs', async () => {
+        const tab = makeTab(1, { pinned: true });
+        await manager.handleUpdated(1, tab, { pinned: true });
+        vi.mocked(fixture.api.sessions.getTabValue).mockClear();
+        vi.mocked(fixture.api.storage.local.set).mockClear();
+
+        await manager.handleUpdated(1, tab, { url: tab.url });
+
+        expect(fixture.api.sessions.getTabValue).not.toHaveBeenCalled();
+        expect(fixture.api.storage.local.set).not.toHaveBeenCalled();
+    });
+
+    it('batches importExisting into a single storage write', async () => {
+        fixture.tabs = [
+            makeTab(1, { pinned: true }),
+            makeTab(2, { mutedInfo: { muted: true } }),
+            makeTab(3, { pinned: true, mutedInfo: { muted: true } }),
+        ];
+        await manager.importExisting();
+        expect(fixture.api.storage.local.set).toHaveBeenCalledTimes(1);
+    });
+
+    it('skips tab queries during reconcile when the registry is empty', async () => {
+        await manager.reconcile();
+        expect(fixture.api.tabs.query).not.toHaveBeenCalled();
+        expect(fixture.api.sessions.getTabValue).not.toHaveBeenCalled();
+    });
+
+    it('retains permanent records when handleRemoved clears cached tab state', async () => {
+        const tab = makeTab(1, { pinned: true });
+        await manager.handleUpdated(1, tab, { pinned: true });
+        manager.handleRemoved(1);
+        expect(manager.snapshot().tabs).toHaveLength(1);
+    });
 });

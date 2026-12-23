@@ -6,20 +6,36 @@ const ready = permanentTabs.initialize().catch((error) => {
     throw error;
 });
 
+const noteStartupActivity = () => permanentTabs.noteStartupActivity();
+
 browser.tabs.onUpdated.addListener(
-    (tabId, _changeInfo, tab) => {
-        void ready.then(() => permanentTabs.handleUpdated(tabId, tab)).catch(console.error);
+    (tabId, changeInfo, tab) => {
+        void ready.then(() => permanentTabs.handleUpdated(tabId, tab, changeInfo)).catch(console.error);
     },
     { properties: ['pinned', 'mutedInfo', 'url'] },
 );
 
-browser.tabs.onCreated.addListener(() => permanentTabs.noteStartupActivity());
-browser.windows.onCreated.addListener(() => permanentTabs.noteStartupActivity());
+browser.tabs.onRemoved.addListener((tabId) => {
+    permanentTabs.handleRemoved(tabId);
+});
 
 browser.runtime.onInstalled.addListener((details) => {
     if (details.reason === 'install') void ready.then(() => permanentTabs.importExisting()).catch(console.error);
 });
 
 browser.runtime.onStartup.addListener(() => {
-    void ready.then(() => permanentTabs.startStartupReconciliation()).catch(console.error);
+    browser.tabs.onCreated.addListener(noteStartupActivity);
+    browser.windows.onCreated.addListener(noteStartupActivity);
+    void ready
+        .then(() =>
+            permanentTabs.startStartupReconciliation(() => {
+                browser.tabs.onCreated.removeListener(noteStartupActivity);
+                browser.windows.onCreated.removeListener(noteStartupActivity);
+            }),
+        )
+        .catch((error) => {
+            browser.tabs.onCreated.removeListener(noteStartupActivity);
+            browser.windows.onCreated.removeListener(noteStartupActivity);
+            console.error(error);
+        });
 });
