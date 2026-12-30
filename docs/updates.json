@@ -3,9 +3,9 @@
         "@permanent-tab-actions.jivanf": {
             "updates": [
                 {
-                    "version": "0.1.2",
-                    "update_link": "https://github.com/jivanf/permanent-tab-actions/releases/download/v0.1.2/permanent-tab-actions-0.1.2.xpi",
-                    "update_hash": "sha256:54eedefc9c621bd2ae8ed91605e53e5c2d19c0b305087656b0b2b10ed45dce0a"
+                    "version": "0.1.3",
+                    "update_link": "https://github.com/jivanf/permanent-tab-actions/releases/download/v0.1.3/permanent-tab-actions-0.1.3.xpi",
+                    "update_hash": "sha256:3841cd34646c0eb99b0255c74b8da93d9541cb7c1d1fedd4a5c0005ff28cebd0"
                 }
             ]
         }
