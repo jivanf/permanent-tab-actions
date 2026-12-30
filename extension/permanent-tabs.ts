@@ -39,6 +39,9 @@ export interface BrowserApi {
     cookies: {
         getAllCookieStores(): Promise<browser.cookies.CookieStore[]>;
     };
+    windows?: {
+        getAll(getInfo?: browser.windows._GetAllGetInfo): Promise<browser.windows.Window[]>;
+    };
 }
 
 const emptyRegistry = (): PermanentTabRegistry => ({ version: 1, nextOrder: 0, tabs: [] });
@@ -68,14 +71,21 @@ function tabMuted(tab: Tab): boolean {
     return tab.mutedInfo?.muted ?? false;
 }
 
+function isSessionRestoreUrl(url: string | undefined): boolean {
+    return url === 'about:sessionrestore' || url === 'about:welcomeback';
+}
+
 export class PermanentTabs {
     private registry: PermanentTabRegistry = emptyRegistry();
     private queue: Promise<void> = Promise.resolve();
     private applying = new Set<number>();
     private trackedTabIds = new Map<number, string>();
+    private sessionRestoreTabIds = new Set<number>();
     private startupTimer: ReturnType<typeof setTimeout> | undefined;
     private startupDeadline = 0;
     private startupSettling = false;
+    private reconciling = false;
+    private pendingWindowReconcile = false;
     private onStartupSettled: (() => void) | undefined;
 
     constructor(
@@ -100,8 +110,35 @@ export class PermanentTabs {
         return structuredClone(this.registry);
     }
 
-    handleRemoved(tabId: number): void {
+    handleRemoved(tabId: number): boolean {
         this.trackedTabIds.delete(tabId);
+        return this.sessionRestoreTabIds.delete(tabId);
+    }
+
+    handleSessionRestoreUpdated(tabId: number, tab: Tab): boolean {
+        if (!this.sessionRestoreTabIds.has(tabId)) return false;
+        if (!tab.url || isSessionRestoreUrl(tab.url)) return false;
+        this.sessionRestoreTabIds.delete(tabId);
+        return true;
+    }
+
+    handleWindowCreated(window: Pick<browser.windows.Window, 'incognito' | 'type'>): boolean {
+        if (!this.pendingWindowReconcile || window.incognito || window.type !== 'normal') return false;
+        this.pendingWindowReconcile = false;
+        return true;
+    }
+
+    beginStartup(): void {
+        this.startupSettling = true;
+    }
+
+    cancelStartup(): void {
+        if (this.startupTimer) {
+            clearTimeout(this.startupTimer);
+            this.startupTimer = undefined;
+        }
+        this.startupSettling = false;
+        this.onStartupSettled = undefined;
     }
 
     handleUpdated(
@@ -109,7 +146,13 @@ export class PermanentTabs {
         tab: Tab,
         changeInfo?: Partial<browser.tabs._OnUpdatedChangeInfo>,
     ): Promise<void> {
-        if (this.startupSettling || this.applying.has(tabId) || tab.incognito || tab.id === undefined) {
+        if (
+            this.startupSettling ||
+            this.reconciling ||
+            this.applying.has(tabId) ||
+            tab.incognito ||
+            tab.id === undefined
+        ) {
             return Promise.resolve();
         }
         const active = tab.pinned || tabMuted(tab);
@@ -157,6 +200,11 @@ export class PermanentTabs {
     }
 
     startStartupReconciliation(onSettled?: () => void): void {
+        if (this.registry.tabs.length === 0) {
+            this.cancelStartup();
+            onSettled?.();
+            return;
+        }
         this.startupSettling = true;
         this.startupDeadline = Date.now() + 5000;
         this.onStartupSettled = onSettled;
@@ -169,11 +217,14 @@ export class PermanentTabs {
         const delay = Math.max(0, Math.min(500, this.startupDeadline - Date.now()));
         this.startupTimer = setTimeout(() => {
             this.startupTimer = undefined;
-            this.startupSettling = false;
             const onSettled = this.onStartupSettled;
             this.onStartupSettled = undefined;
             onSettled?.();
-            void this.reconcile().catch(this.report);
+            void this.reconcile()
+                .catch(this.report)
+                .finally(() => {
+                    if (!this.startupTimer) this.startupSettling = false;
+                });
         }, delay);
     }
 
@@ -181,73 +232,105 @@ export class PermanentTabs {
         return this.exclusive(async () => {
             if (this.registry.tabs.length === 0) return;
 
-            const openTabs = (await this.api.tabs.query({ windowType: 'normal' })).filter(
-                (tab) => !tab.incognito && tab.id !== undefined,
-            );
-            const records = new Map(this.registry.tabs.map((record) => [record.id, record]));
-            const claimed = new Set<string>();
-            const unassociated: Tab[] = [];
-
-            const recordIds = await Promise.all(openTabs.map((tab) => this.getRecordId(tab.id!)));
-            for (let i = 0; i < openTabs.length; i++) {
-                const tab = openTabs[i];
-                const recordId = recordIds[i];
-                const record = recordId ? records.get(recordId) : undefined;
-                if (!record || claimed.has(record.id)) {
-                    unassociated.push(tab);
-                    continue;
-                }
-                claimed.add(record.id);
-                this.trackedTabIds.set(tab.id!, record.id);
-                await this.applyRecord(tab.id!, tab, record);
-            }
-
-            const unmatched = this.registry.tabs.filter((record) => !claimed.has(record.id));
-            for (const tab of unassociated) {
-                const match = unmatched.find(
-                    (record) =>
-                        !claimed.has(record.id) &&
-                        record.url === tab.url &&
-                        record.cookieStoreId === (tab.cookieStoreId ?? DEFAULT_COOKIE_STORE),
+            this.reconciling = true;
+            try {
+                const openTabs = (await this.api.tabs.query({ windowType: 'normal' })).filter(
+                    (tab) => !tab.incognito && tab.id !== undefined,
                 );
-                if (!match) continue;
-                claimed.add(match.id);
-                this.trackedTabIds.set(tab.id!, match.id);
-                await this.api.sessions.setTabValue(tab.id!, SESSION_KEY, match.id);
-                await this.applyRecord(tab.id!, tab, match);
-            }
-
-            const targetWindowId = openTabs[0]?.windowId;
-            if (targetWindowId === undefined) return;
-
-            const stores = await this.availableCookieStores();
-            let changed = false;
-            for (const record of this.registry.tabs
-                .filter((item) => !claimed.has(item.id))
-                .sort((a, b) => a.order - b.order)) {
-                try {
-                    let cookieStoreId = record.cookieStoreId;
-                    if (!stores.has(cookieStoreId)) {
-                        cookieStoreId = DEFAULT_COOKIE_STORE;
-                        record.cookieStoreId = cookieStoreId;
-                        changed = true;
+                for (const tab of openTabs) {
+                    if (isSessionRestoreUrl(tab.url)) {
+                        this.sessionRestoreTabIds.add(tab.id!);
                     }
-                    const created = await this.api.tabs.create({
-                        windowId: targetWindowId,
-                        url: record.url,
-                        cookieStoreId,
-                        pinned: record.pinned,
-                        active: false,
-                    });
-                    if (created.id === undefined) continue;
-                    this.trackedTabIds.set(created.id, record.id);
-                    await this.api.sessions.setTabValue(created.id, SESSION_KEY, record.id);
-                    await this.applyRecord(created.id, created, record);
-                } catch (error) {
-                    this.report(error);
                 }
+
+                const records = new Map(this.registry.tabs.map((record) => [record.id, record]));
+                const claimed = new Set<string>();
+                const unassociated: Tab[] = [];
+
+                const recordIds = await Promise.all(openTabs.map((tab) => this.getRecordId(tab.id!)));
+                for (let i = 0; i < openTabs.length; i++) {
+                    const tab = openTabs[i];
+                    const recordId = recordIds[i];
+                    const record = recordId ? records.get(recordId) : undefined;
+                    if (!record || claimed.has(record.id)) {
+                        unassociated.push(tab);
+                        continue;
+                    }
+                    claimed.add(record.id);
+                    this.trackedTabIds.set(tab.id!, record.id);
+                    await this.applyRecord(tab.id!, tab, record);
+                }
+
+                const unmatched = this.registry.tabs.filter((record) => !claimed.has(record.id));
+                const stillUnassociated: Tab[] = [];
+                for (const tab of unassociated) {
+                    const match = unmatched.find(
+                        (record) =>
+                            !claimed.has(record.id) &&
+                            record.url === tab.url &&
+                            record.cookieStoreId === (tab.cookieStoreId ?? DEFAULT_COOKIE_STORE),
+                    );
+                    if (!match) {
+                        stillUnassociated.push(tab);
+                        continue;
+                    }
+                    claimed.add(match.id);
+                    this.trackedTabIds.set(tab.id!, match.id);
+                    await this.api.sessions.setTabValue(tab.id!, SESSION_KEY, match.id);
+                    await this.applyRecord(tab.id!, tab, match);
+                }
+
+                const targetWindowId = openTabs[0]?.windowId ?? (await this.findNormalWindowId());
+                if (targetWindowId === undefined) {
+                    this.pendingWindowReconcile = true;
+                    return;
+                }
+                this.pendingWindowReconcile = false;
+
+                const stores = await this.availableCookieStores();
+                let changed = false;
+                for (const record of this.registry.tabs
+                    .filter((item) => !claimed.has(item.id))
+                    .sort((a, b) => a.order - b.order)) {
+                    try {
+                        let cookieStoreId = record.cookieStoreId;
+                        if (!stores.has(cookieStoreId)) {
+                            cookieStoreId = DEFAULT_COOKIE_STORE;
+                            record.cookieStoreId = cookieStoreId;
+                            changed = true;
+                        }
+                        const created = await this.api.tabs.create({
+                            windowId: targetWindowId,
+                            url: record.url,
+                            cookieStoreId,
+                            pinned: record.pinned,
+                            active: false,
+                        });
+                        if (created.id === undefined) continue;
+                        this.applying.add(created.id);
+                        try {
+                            this.trackedTabIds.set(created.id, record.id);
+                            await this.api.sessions.setTabValue(created.id, SESSION_KEY, record.id);
+                            await this.applyRecord(created.id, created, record);
+                        } finally {
+                            const createdId = created.id;
+                            setTimeout(() => this.applying.delete(createdId), 0);
+                        }
+                    } catch (error) {
+                        this.report(error);
+                    }
+                }
+
+                for (const tab of stillUnassociated) {
+                    if (tab.pinned || tabMuted(tab)) {
+                        if (await this.captureTab(tab, false)) changed = true;
+                    }
+                }
+
+                if (changed) await this.save();
+            } finally {
+                this.reconciling = false;
             }
-            if (changed) await this.save();
         });
     }
 
@@ -278,15 +361,16 @@ export class PermanentTabs {
         if (index >= 0) {
             const record = this.registry.tabs[index];
             this.trackedTabIds.set(tab.id, record.id);
+            const nextUrl = tab.url === 'about:blank' && record.url !== 'about:blank' ? record.url : tab.url;
             if (
-                record.url === tab.url &&
+                record.url === nextUrl &&
                 record.pinned === tab.pinned &&
                 record.muted === muted &&
                 record.cookieStoreId === cookieStoreId
             ) {
                 return false;
             }
-            record.url = tab.url;
+            record.url = nextUrl;
             record.pinned = tab.pinned;
             record.muted = muted;
             record.cookieStoreId = cookieStoreId;
@@ -332,6 +416,16 @@ export class PermanentTabs {
             return new Set([DEFAULT_COOKIE_STORE, ...stores.map((store) => store.id)]);
         } catch {
             return new Set([DEFAULT_COOKIE_STORE]);
+        }
+    }
+
+    private async findNormalWindowId(): Promise<number | undefined> {
+        if (!this.api.windows) return undefined;
+        try {
+            const windows = await this.api.windows.getAll({ windowTypes: ['normal'] });
+            return windows.find((win) => !win.incognito && win.id !== undefined)?.id;
+        } catch {
+            return undefined;
         }
     }
 
